@@ -1,0 +1,200 @@
+{
+  "name": "Slack Multilingual Translator (JP/EN/ZH-TW)",
+  "nodes": [
+    {
+      "parameters": {
+        "path": "slack/events",
+        "options": {
+          "responseData": "",
+          "responseCode": 200,
+          "responseHeaders": {},
+          "responseMode": "responseNode"
+        }
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -80,
+        300
+      ],
+      "name": "Slack Webhook (Events)",
+      "webhookId": "slack-events-webhook",
+      "notesInFlow": true,
+      "notes": "Configure this URL in Slack > Event Subscriptions.\nMethod: POST\nPath: /slack/events",
+      "credentials": {}
+    },
+    {
+      "parameters": {
+        "functionCode": "// Prepare immediate ACK for Slack Events API, including URL verification\n// Slack sends { type: 'url_verification', challenge: '...' } initially\n// For normal events, return 'ok' quickly to avoid retries\nconst body = $json.body || {};\nif (body.type === 'url_verification' && body.challenge) {\n  return [{ data: { challenge: body.challenge }, headers: { 'Content-Type': 'text/plain' } }];\n}\nreturn [{ data: { ok: true }, headers: { 'Content-Type': 'application/json' } }];\n"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        140,
+        180
+      ],
+      "name": "Prepare ACK"
+    },
+    {
+      "parameters": {
+        "responseBody": "={{$json.data}}",
+        "responseHeaders": "={{$json.headers}}",
+        "responseCode": 200
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        360,
+        180
+      ],
+      "name": "Respond to Slack"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Guard logic: drop bot messages, retries, already-translated, metadata, and choose thread_ts\nconst body = $json.body || {};\nconst headers = $json.headers || {};\nconst event = body.event || {};\n\n// 1) Slack retry\nif (headers['x-slack-retry-num']) {\n  return []; // stop\n}\n\n// 2) Only message events\nif (body.type !== 'event_callback') return [];\nif (!event || !event.type || !event.channel) return [];\nif (!['message','app_mention','message.channels','message.groups','message.im','message.mpim'].includes(event.type)) {\n  // Some workspaces label as 'message', safe to proceed only for messages\n  if (event.type !== 'message') return [];\n}\n\n// 3) Ignore bot messages\nif (event.subtype === 'bot_message') return [];\nif (event.bot_id) return [];\n\nconst text = (event.text || '').toString();\nif (!text) return [];\n\n// 4) Already translated format\nif (/(^|\\n)(JP:|EN:|ZH-TW:)/i.test(text)) return [];\n\n// 5) Metadata style — if your workspace includes it via app, you can add a marker; here we can't read message metadata from events safely, skip.\n\n// 6) Determine thread_ts (reply to original message thread)\nconst thread_ts = event.thread_ts || event.ts;\n\nreturn [{\n  channel: event.channel,\n  text,\n  thread_ts,\n  user: event.user,\n  event_id: body.event_id || headers['x-slack-request-timestamp'] || Date.now().toString()\n}];\n"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        140,
+        420
+      ],
+      "name": "Guards"
+    },
+    {
+      "parameters": {
+        "operation": "chat",
+        "model": "gpt-4o-mini",
+        "systemMessage": "You are a professional multilingual translator for Slack. Translate the user's message into all of the following languages and output in a strict, fixed format.\n\nLanguages to output:\n- JP (Japanese)\n- EN (English)\n- ZH-TW (Traditional Chinese)\n\nRules:\n1) Output format MUST be exactly:\nJP: <Japanese>\nEN: <English>\nZH-TW: <Traditional Chinese>\n2) Do not add explanations or extra commentary.\n3) Preserve names, @mentions, #channels, URLs, code blocks, and inline code.\n4) If the source contains code blocks (``` ... ```), keep them unchanged and do not translate inside code.\n5) Keep tone and level of formality natural for business Slack.\n",
+        "messages": [
+          {
+            "role": "user",
+            "content": "={{$json.text}}"
+          }
+        ],
+        "options": {}
+      },
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 4,
+      "position": [
+        360,
+        420
+      ],
+      "name": "Translate (OpenAI)",
+      "credentials": {
+        "openAiApi": {
+          "id": "__PLACEHOLDER__",
+          "name": "Add your OpenAI API Key in Credentials"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "// Parse OpenAI output into JP/EN/ZH-TW and build Slack blocks\nconst raw = $json.choices?.[0]?.message?.content || $json.data?.[0]?.content || '';\nfunction pick(label) {\n  const m = raw.match(new RegExp(label + ':(.*?)(?:\\n[A-Z\\-]+:|$)', 'is'));\n  return (m && m[1] ? m[1].trim() : '');\n}\nconst jp = pick('JP');\nconst en = pick('EN');\nconst zh = pick('ZH-TW');\n\nconst original = $items('Guards')[0].json.text;\nconst channel = $items('Guards')[0].json.channel;\nconst thread_ts = $items('Guards')[0].json.thread_ts;\n\nconst blocks = [\n  { type: 'section', text: { type: 'mrkdwn', text: '*🌐 自動翻訳 / Auto Translation*' } },\n  { type: 'divider' },\n];\nif (jp) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `*日本語*\\n${jp}` } });\nif (en) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `*English*\\n${en}` } });\nif (zh) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `*繁體中文*\\n${zh}` } });\nblocks.push({ type: 'context', elements: [ { type: 'mrkdwn', text: '原文 / Original:\\n' + (original.length > 400 ? original.slice(0,397) + '...' : original) } ] });\n\nreturn [{\n  channel,\n  thread_ts,\n  text: 'Auto translation: JP/EN/ZH-TW',\n  blocks\n}];\n"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        600,
+        420
+      ],
+      "name": "Build Slack Payload"
+    },
+    {
+      "parameters": {
+        "url": "https://slack.com/api/chat.postMessage",
+        "options": {},
+        "jsonParameters": true,
+        "sendBody": true,
+        "specifyHeaders": true,
+        "headerParametersJson": "{\"Authorization\": \"Bearer ADD_YOUR_SLACK_BOT_TOKEN_HERE\", \"Content-Type\": \"application/json; charset=utf-8\"}",
+        "bodyParametersJson": "={ \"channel\": $json.channel, \"thread_ts\": $json.thread_ts, \"text\": $json.text, \"blocks\": $json.blocks, \"metadata\": { \"event_type\": \"auto_translation\", \"event_payload\": { \"languages\": [\"JP\",\"EN\",\"ZH-TW\"] } } }"
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        840,
+        420
+      ],
+      "name": "Post to Slack (HTTP)"
+    }
+  ],
+  "connections": {
+    "Slack Webhook (Events)": {
+      "main": [
+        [
+          {
+            "node": "Prepare ACK",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Guards",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare ACK": {
+      "main": [
+        [
+          {
+            "node": "Respond to Slack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guards": {
+      "main": [
+        [
+          {
+            "node": "Translate (OpenAI)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Translate (OpenAI)": {
+      "main": [
+        [
+          {
+            "node": "Build Slack Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Slack Payload": {
+      "main": [
+        [
+          {
+            "node": "Post to Slack (HTTP)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "staticData": {},
+  "meta": {
+    "templateCredsSetup": true,
+    "instanceId": "template"
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": "DEFAULT"
+  },
+  "tags": [
+    "slack",
+    "translation",
+    "openai",
+    "jp-en-zh-tw"
+  ]
+}
